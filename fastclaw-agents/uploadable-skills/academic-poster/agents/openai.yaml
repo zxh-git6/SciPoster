@@ -1,0 +1,7 @@
+interface:
+  display_name: "Academic Poster"
+  short_description: "Generate one-click academic poster drafts."
+  default_prompt: "Use $academic-poster to turn my paper abstract into a structured academic poster draft."
+
+policy:
+  allow_implicit_invocation: true

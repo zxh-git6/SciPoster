@@ -1,0 +1,733 @@
+import type { AppState, AuthSession, JobResult, JobType, LanguageCode, PaperInput } from "../shared/types";
+
+type AppDeps = {
+  logoUrl: string;
+  api: {
+    baseUrl: string;
+    health: () => Promise<boolean>;
+    register: (email: string, username: string, password: string) => Promise<any>;
+    login: (account: string, password: string) => Promise<any>;
+    me: (token: string) => Promise<any>;
+    credits: (userId: string) => Promise<any>;
+    history: (userId: string) => Promise<any>;
+    createJob: (userId: string, jobType: JobType, paper: PaperInput) => Promise<any>;
+    createOrder: (userId: string, packageId: string, paymentMethod: "wechat" | "alipay" | "bank_card") => Promise<any>;
+    refreshState: (userId: string) => Promise<any>;
+    toSession: (payload: any) => AuthSession | null;
+    errorMessage: (error: unknown) => string;
+  };
+  auth: {
+    defaultUserId: string;
+    defaultNickname: string;
+    storageKey: string;
+  };
+};
+
+type ProgressStage = {
+  key: string;
+  label: string;
+  status: "done" | "active" | "pending";
+};
+
+const jobLabels: Record<JobType, string> = {
+  poster: "生成海报",
+  slides: "生成 PPT",
+  popular_article: "生成科普推文",
+  xiaohongshu: "生成小红书",
+};
+
+const jobDescriptions: Record<JobType, string> = {
+  poster: "上传论文后，自动提炼结构、规划版式并生成学术海报草稿。",
+  slides: "将论文内容转换为适合组会和答辩的结构化 PPT 内容包。",
+  popular_article: "把论文转为清晰、可信的公众传播推文与配图建议。",
+  xiaohongshu: "生成适合平台风格的标题、卡片文案与封面建议。",
+};
+
+const jobImages: Record<JobType, string> = {
+  poster: "/poster.png",
+  slides: "/slides.png",
+  popular_article: "/popular_article.png",
+  xiaohongshu: "/redbook.png",
+};
+
+const promptExamples: Record<JobType, string[]> = {
+  poster: ["生成一版适合国际会议展示的海报", "强调方法创新与实验结果", "适合 A0 纵向学术海报"],
+  slides: ["做 12 页组会汇报", "突出实验设计和结论", "适合导师汇报的正式风格"],
+  popular_article: ["写成中文科普推文", "语言通俗但准确", "给出配图与图表建议"],
+  xiaohongshu: ["做成图文卡片笔记", "标题更有传播力", "保持科研可信度"],
+};
+
+function el<T extends HTMLElement>(selector: string, root: ParentNode = document): T {
+  const node = root.querySelector<T>(selector);
+  if (!node) {
+    throw new Error(`Missing element: ${selector}`);
+  }
+  return node;
+}
+
+function readStoredSession(storageKey: string): AuthSession | null {
+  const raw = window.localStorage.getItem(storageKey);
+  if (!raw) {
+    return null;
+  }
+  try {
+    return JSON.parse(raw) as AuthSession;
+  } catch {
+    window.localStorage.removeItem(storageKey);
+    return null;
+  }
+}
+
+function saveSession(storageKey: string, session: AuthSession | null): void {
+  if (!session) {
+    window.localStorage.removeItem(storageKey);
+    return;
+  }
+  window.localStorage.setItem(storageKey, JSON.stringify(session));
+}
+
+function formatTime(value: string): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(value));
+}
+
+function buildStages(activeIndex: number, doneAll = false): ProgressStage[] {
+  const labels = ["已接收任务", "论文解析中", "内容规划中", "版面渲染中"];
+  return labels.map((label, index) => ({
+    key: `${index}`,
+    label,
+    status: doneAll ? "done" : index < activeIndex ? "done" : index === activeIndex ? "active" : "pending",
+  }));
+}
+
+function placeholderPreview(jobType: JobType): string {
+  return `
+    <div class="preview-placeholder">
+      <div class="preview-orbit"></div>
+      <img src="${jobImages[jobType]}" alt="${jobLabels[jobType]}" />
+      <strong>${jobLabels[jobType]}</strong>
+      <span>等待生成结果预览</span>
+    </div>
+  `;
+}
+
+export function renderApp(root: HTMLDivElement, deps: AppDeps): void {
+  root.innerHTML = `
+    <div class="site-shell">
+      <header class="site-header">
+        <div class="site-brand">
+          <img src="${deps.logoUrl}" alt="SciPoster" />
+          <div>
+            <strong>SciPoster</strong>
+            <span>Research Content Studio</span>
+          </div>
+        </div>
+        <nav class="site-nav">
+          <a href="#features">功能</a>
+          <a href="#workflow">流程</a>
+          <a href="#workspace">工作台</a>
+        </nav>
+        <div class="site-actions">
+          <button class="ghost-btn" id="open-auth-btn">登录 / 注册</button>
+          <button class="primary-btn" id="jump-workspace-btn">立即开始</button>
+        </div>
+      </header>
+
+      <main class="landing-page" id="landing-page">
+        <section class="hero-section">
+          <div class="hero-copy">
+            <div class="hero-badge">Academic AI Workflow</div>
+            <h1>把论文变成海报、PPT、科普推文和小红书内容</h1>
+            <p>为科研团队提供更完整的前后端工作流：上传论文、实时生成、预览交付物、导出下载，一套界面完成从输入到输出。</p>
+            <div class="hero-cta">
+              <button class="primary-btn" id="hero-start-btn">进入工作台</button>
+              <button class="ghost-btn" id="hero-auth-btn">登录或注册</button>
+            </div>
+          </div>
+          <div class="hero-visual">
+            <div class="hero-orb hero-orb-a"></div>
+            <div class="hero-orb hero-orb-b"></div>
+            <div class="hero-card-stack">
+              <article class="hero-panel-card">
+                <span>Poster</span>
+                <strong>Upload paper</strong>
+                <small>Structure, outline, render</small>
+              </article>
+              <article class="hero-panel-card accent">
+                <span>Slides</span>
+                <strong>Meeting-ready deck</strong>
+                <small>Speaker notes included</small>
+              </article>
+              <article class="hero-panel-card">
+                <span>Article</span>
+                <strong>Science communication</strong>
+                <small>Charts, motion, copy ideas</small>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <section class="feature-section" id="features">
+          <div class="section-heading">
+            <span>四大核心功能</span>
+            <h2>一个平台，覆盖科研内容生成的主要交付场景</h2>
+          </div>
+          <div class="feature-grid">
+            ${(["poster", "slides", "popular_article", "xiaohongshu"] as JobType[])
+              .map(
+                (type) => `
+                  <article class="feature-card">
+                    <img src="${jobImages[type]}" alt="${jobLabels[type]}" />
+                    <div>
+                      <h3>${jobLabels[type]}</h3>
+                      <p>${jobDescriptions[type]}</p>
+                    </div>
+                  </article>
+                `,
+              )
+              .join("")}
+          </div>
+        </section>
+
+        <section class="workflow-section" id="workflow">
+          <div class="section-heading">
+            <span>工作流</span>
+            <h2>上传论文后，用户可以实时看到进度、预览与导出</h2>
+          </div>
+          <div class="workflow-board">
+            <div class="workflow-step"><strong>01</strong><span>上传 PDF / DOCX / 文本</span></div>
+            <div class="workflow-step"><strong>02</strong><span>系统解析与任务规划</span></div>
+            <div class="workflow-step"><strong>03</strong><span>工作台实时展示生成进度</span></div>
+            <div class="workflow-step"><strong>04</strong><span>右侧预览并导出结果文件</span></div>
+          </div>
+        </section>
+      </main>
+
+      <section class="auth-modal hidden" id="auth-modal">
+        <div class="auth-dialog">
+          <button class="modal-close" id="close-auth-btn">×</button>
+          <div class="auth-tabs">
+            <button class="auth-tab active" data-auth-tab="login">登录</button>
+            <button class="auth-tab" data-auth-tab="register">注册</button>
+          </div>
+
+          <form id="login-form" class="auth-form">
+            <label><span>邮箱或用户名</span><input id="login-account" placeholder="请输入邮箱或用户名" /></label>
+            <label><span>密码</span><input id="login-password" type="password" placeholder="请输入密码" /></label>
+            <button class="primary-btn" type="submit">登录进入工作台</button>
+          </form>
+
+          <form id="register-form" class="auth-form hidden">
+            <label><span>邮箱</span><input id="register-email" type="email" placeholder="name@example.com" /></label>
+            <label><span>用户名</span><input id="register-username" placeholder="请输入用户名" /></label>
+            <label><span>密码</span><input id="register-password" type="password" placeholder="至少 6 位密码" /></label>
+            <button class="primary-btn" type="submit">注册并进入工作台</button>
+          </form>
+
+          <p class="auth-feedback" id="auth-feedback"></p>
+        </div>
+      </section>
+
+      <section class="workspace-shell hidden" id="workspace">
+        <aside class="workspace-sidebar">
+          <div class="workspace-brand">
+            <img src="${deps.logoUrl}" alt="SciPoster" />
+            <strong>SciPoster</strong>
+          </div>
+
+          <div class="workspace-menu" id="workspace-menu"></div>
+
+          <div class="workspace-history">
+            <div class="sidebar-title-row">
+              <h3>历史记录</h3>
+            </div>
+            <div id="history-list" class="history-list"></div>
+          </div>
+
+          <div class="workspace-user">
+            <div class="user-chip" id="account-name">未登录</div>
+            <div class="user-stats">
+              <div><span>积分</span><strong id="credit-balance">--</strong></div>
+              <div><span>可用</span><strong id="credit-available">--</strong></div>
+            </div>
+          </div>
+        </aside>
+
+        <div class="workspace-main">
+          <div class="workspace-center">
+            <header class="center-header">
+              <div>
+                <div class="center-kicker">Workspace</div>
+                <h2 id="workspace-title">生成海报</h2>
+                <p id="workspace-description"></p>
+              </div>
+              <div class="center-actions">
+                <button class="ghost-btn" id="back-home-btn">返回首页</button>
+                <button class="ghost-btn" id="logout-btn">退出</button>
+              </div>
+            </header>
+
+            <div class="message-thread" id="message-thread"></div>
+
+            <div class="composer-panel">
+              <div class="upload-row">
+                <label class="upload-box">
+                  <input id="paper-file" type="file" accept=".pdf,.doc,.docx,.txt" />
+                  <span>上传论文文件</span>
+                  <small id="file-name">支持 PDF / DOC / DOCX / TXT</small>
+                </label>
+                <div class="language-switch">
+                  <span>输出语言</span>
+                  <select id="language-select">
+                    <option value="zh-CN">中文</option>
+                    <option value="en">English</option>
+                  </select>
+                </div>
+              </div>
+
+              <textarea id="prompt-input" class="prompt-input" placeholder="输入你的生成需求，例如：请生成一张正式、规范、适合大会展示的学术海报，并突出研究贡献与实验结果。"></textarea>
+
+              <div class="example-row" id="example-row"></div>
+
+              <div class="composer-actions">
+                <button class="ghost-btn" id="fill-demo-btn">填充示例</button>
+                <button class="primary-btn" id="generate-btn">开始生成</button>
+              </div>
+            </div>
+          </div>
+
+          <aside class="workspace-preview">
+            <div class="preview-header">
+              <div>
+                <div class="center-kicker">Preview</div>
+                <h3>实时预览</h3>
+              </div>
+              <div class="preview-actions">
+                <button class="ghost-btn" id="edit-btn">编辑文字</button>
+                <button class="primary-btn" id="export-btn" disabled>导出</button>
+              </div>
+            </div>
+
+            <div class="preview-stage" id="preview-stage"></div>
+            <div class="preview-files" id="preview-files"></div>
+          </aside>
+        </div>
+      </section>
+    </div>
+  `;
+
+  const state: AppState = {
+    loggedIn: false,
+    userId: deps.auth.defaultUserId,
+    nickname: deps.auth.defaultNickname,
+    pricingRules: [],
+    creditPackages: [],
+    transactions: [],
+    paymentOrders: [],
+    history: [],
+    selectedJobType: "poster",
+    selectedLanguage: "zh-CN",
+  };
+
+  let latestExportUrl: string | null = null;
+  let selectedFile: File | null = null;
+
+  const landingPage = el<HTMLElement>("#landing-page", root);
+  const workspace = el<HTMLElement>("#workspace", root);
+  const authModal = el<HTMLElement>("#auth-modal", root);
+  const authFeedback = el<HTMLElement>("#auth-feedback", root);
+  const workspaceMenu = el<HTMLElement>("#workspace-menu", root);
+  const historyList = el<HTMLElement>("#history-list", root);
+  const accountName = el<HTMLElement>("#account-name", root);
+  const creditBalance = el<HTMLElement>("#credit-balance", root);
+  const creditAvailable = el<HTMLElement>("#credit-available", root);
+  const workspaceTitle = el<HTMLElement>("#workspace-title", root);
+  const workspaceDescription = el<HTMLElement>("#workspace-description", root);
+  const messageThread = el<HTMLElement>("#message-thread", root);
+  const previewStage = el<HTMLElement>("#preview-stage", root);
+  const previewFiles = el<HTMLElement>("#preview-files", root);
+  const exportBtn = el<HTMLButtonElement>("#export-btn", root);
+  const promptInput = el<HTMLTextAreaElement>("#prompt-input", root);
+  const fileInput = el<HTMLInputElement>("#paper-file", root);
+  const fileName = el<HTMLElement>("#file-name", root);
+  const languageSelect = el<HTMLSelectElement>("#language-select", root);
+  const exampleRow = el<HTMLElement>("#example-row", root);
+  const generateBtn = el<HTMLButtonElement>("#generate-btn", root);
+  const loginForm = el<HTMLFormElement>("#login-form", root);
+  const registerForm = el<HTMLFormElement>("#register-form", root);
+
+  function setAuthMessage(text: string, isError = false): void {
+    authFeedback.textContent = text;
+    authFeedback.dataset.error = isError ? "true" : "false";
+  }
+
+  function renderMenu(): void {
+    workspaceMenu.innerHTML = (["poster", "slides", "popular_article", "xiaohongshu"] as JobType[])
+      .map(
+        (type) => `
+          <button class="menu-item ${state.selectedJobType === type ? "active" : ""}" data-job-type="${type}">
+            <img src="${jobImages[type]}" alt="${jobLabels[type]}" />
+            <div>
+              <strong>${jobLabels[type]}</strong>
+              <span>${jobDescriptions[type]}</span>
+            </div>
+          </button>
+        `,
+      )
+      .join("");
+  }
+
+  function renderExamples(): void {
+    exampleRow.innerHTML = promptExamples[state.selectedJobType]
+      .map((item) => `<button class="example-pill" data-example="${item}">${item}</button>`)
+      .join("");
+  }
+
+  function renderHistory(): void {
+    historyList.innerHTML = state.history.length
+      ? state.history
+          .map(
+            (item) => `
+              <button class="history-item" data-job-id="${item.jobId}">
+                <strong>${jobLabels[item.jobType]}</strong>
+                <p>${item.title}</p>
+                <small>${formatTime(item.createdAt)}</small>
+              </button>
+            `,
+          )
+          .join("")
+      : `<div class="sidebar-empty">还没有生成记录。</div>`;
+  }
+
+  function renderAccount(): void {
+    accountName.textContent = state.nickname;
+    creditBalance.textContent = state.account ? String(state.account.balance) : "--";
+    creditAvailable.textContent = state.account ? String(state.account.available) : "--";
+  }
+
+  function renderWorkspaceHeader(): void {
+    workspaceTitle.textContent = jobLabels[state.selectedJobType];
+    workspaceDescription.textContent = jobDescriptions[state.selectedJobType];
+  }
+
+  function renderIdlePreview(): void {
+    previewStage.innerHTML = placeholderPreview(state.selectedJobType);
+    previewFiles.innerHTML = "";
+    latestExportUrl = null;
+    exportBtn.disabled = true;
+  }
+
+  function renderProgressCard(stages: ProgressStage[], percent: number, prompt: string): void {
+    messageThread.innerHTML = `
+      <article class="message-card user">
+        <div class="message-label">你的需求</div>
+        <p>${prompt}</p>
+      </article>
+      <article class="message-card assistant">
+        <div class="message-label">生成进度</div>
+        <p>${jobDescriptions[state.selectedJobType]}</p>
+        <div class="progress-list">
+          ${stages
+            .map(
+              (stage) => `
+                <div class="progress-item ${stage.status}">
+                  <span class="progress-dot"></span>
+                  <strong>${stage.label}</strong>
+                </div>
+              `,
+            )
+            .join("")}
+        </div>
+        <div class="progress-meter">
+          <div class="progress-bar" style="width:${percent}%"></div>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderGeneratingPreview(percent: number): void {
+    previewStage.innerHTML = `
+      <div class="preview-loading-card">
+        <div class="loading-graphic"></div>
+        <strong>${jobLabels[state.selectedJobType]} 生成中</strong>
+        <span>当前进度 ${percent}%</span>
+      </div>
+    `;
+  }
+
+  function renderJobResult(job: JobResult): void {
+    const exportable = job.deliverables.find((item) => item.downloadUrl);
+    latestExportUrl = exportable ? `${deps.api.baseUrl}${exportable.downloadUrl}` : null;
+    exportBtn.disabled = !latestExportUrl;
+
+    messageThread.innerHTML = `
+      <article class="message-card user">
+        <div class="message-label">任务完成</div>
+        <p>${job.summary}</p>
+      </article>
+      <article class="message-card assistant success">
+        <div class="message-label">输出结构</div>
+        <ul>${job.outline.map((item) => `<li>${item}</li>`).join("")}</ul>
+      </article>
+    `;
+
+    previewStage.innerHTML = `
+      <div class="preview-result-card">
+        <img src="${jobImages[state.selectedJobType]}" alt="${jobLabels[state.selectedJobType]}" />
+        <div class="preview-copy">
+          <strong>${jobLabels[state.selectedJobType]} 结果预览</strong>
+          <p>${job.summary}</p>
+        </div>
+      </div>
+    `;
+
+    previewFiles.innerHTML = `
+      <div class="file-list-title">导出文件</div>
+      ${job.deliverables
+        .map(
+          (item) => `
+            <a class="file-item" ${item.downloadUrl ? `href="${deps.api.baseUrl}${item.downloadUrl}" target="_blank"` : ""}>
+              <strong>${item.name}</strong>
+              <span>${item.format}</span>
+            </a>
+          `,
+        )
+        .join("")}
+    `;
+  }
+
+  async function refreshState(): Promise<void> {
+    const snapshot = await deps.api.refreshState(state.userId);
+    state.account = snapshot.account;
+    state.pricingRules = snapshot.pricingRules ?? [];
+    state.creditPackages = snapshot.creditPackages ?? [];
+    state.transactions = snapshot.transactions ?? [];
+    state.paymentOrders = snapshot.paymentOrders ?? [];
+    state.history = snapshot.history ?? [];
+    renderAccount();
+    renderHistory();
+  }
+
+  function enterWorkspace(): void {
+    landingPage.classList.add("hidden");
+    workspace.classList.remove("hidden");
+    renderMenu();
+    renderExamples();
+    renderHistory();
+    renderAccount();
+    renderWorkspaceHeader();
+    renderIdlePreview();
+  }
+
+  function applySession(session: AuthSession): void {
+    state.loggedIn = true;
+    state.userId = session.user.userId;
+    state.nickname = session.user.username;
+    state.token = session.token;
+    saveSession(deps.auth.storageKey, session);
+    authModal.classList.add("hidden");
+    enterWorkspace();
+  }
+
+  async function restoreSession(): Promise<void> {
+    const session = readStoredSession(deps.auth.storageKey);
+    if (!session) {
+      return;
+    }
+    const response = await deps.api.me(session.token);
+    const nextSession = deps.api.toSession(response);
+    if (!nextSession) {
+      saveSession(deps.auth.storageKey, null);
+      return;
+    }
+    applySession(nextSession);
+    state.account = response.account;
+    await refreshState();
+  }
+
+  root.addEventListener("click", async (event) => {
+    const target = event.target as HTMLElement;
+
+    if (target.closest("#open-auth-btn") || target.closest("#hero-auth-btn")) {
+      authModal.classList.remove("hidden");
+      return;
+    }
+
+    if (target.closest("#close-auth-btn")) {
+      authModal.classList.add("hidden");
+      return;
+    }
+
+    if (target.closest("#jump-workspace-btn") || target.closest("#hero-start-btn")) {
+      if (state.loggedIn) {
+        enterWorkspace();
+      } else {
+        authModal.classList.remove("hidden");
+      }
+      return;
+    }
+
+    if (target.closest("#back-home-btn")) {
+      workspace.classList.add("hidden");
+      landingPage.classList.remove("hidden");
+      return;
+    }
+
+    if (target.closest("#logout-btn")) {
+      state.loggedIn = false;
+      state.token = undefined;
+      saveSession(deps.auth.storageKey, null);
+      workspace.classList.add("hidden");
+      landingPage.classList.remove("hidden");
+      return;
+    }
+
+    const tab = target.closest<HTMLElement>("[data-auth-tab]");
+    if (tab) {
+      const mode = tab.dataset.authTab;
+      root.querySelectorAll<HTMLElement>(".auth-tab").forEach((item) => item.classList.toggle("active", item === tab));
+      el<HTMLElement>("#login-form", root).classList.toggle("hidden", mode !== "login");
+      el<HTMLElement>("#register-form", root).classList.toggle("hidden", mode !== "register");
+      setAuthMessage("");
+      return;
+    }
+
+    const menu = target.closest<HTMLElement>("[data-job-type]");
+    if (menu) {
+      state.selectedJobType = menu.dataset.jobType as JobType;
+      renderMenu();
+      renderExamples();
+      renderWorkspaceHeader();
+      renderIdlePreview();
+      return;
+    }
+
+    const example = target.closest<HTMLElement>("[data-example]");
+    if (example) {
+      promptInput.value = example.dataset.example ?? "";
+      return;
+    }
+
+    if (target.closest("#fill-demo-btn")) {
+      promptInput.value = `请根据上传的论文内容完成${jobLabels[state.selectedJobType]}，突出研究贡献、方法流程和关键实验结果。`;
+      return;
+    }
+
+    if (target.closest("#export-btn") && latestExportUrl) {
+      window.open(latestExportUrl, "_blank");
+      return;
+    }
+  });
+
+  fileInput.addEventListener("change", () => {
+    selectedFile = fileInput.files?.[0] ?? null;
+    fileName.textContent = selectedFile ? selectedFile.name : "支持 PDF / DOC / DOCX / TXT";
+  });
+
+  languageSelect.addEventListener("change", () => {
+    state.selectedLanguage = languageSelect.value as LanguageCode;
+  });
+
+  loginForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const account = el<HTMLInputElement>("#login-account", root).value.trim();
+      const password = el<HTMLInputElement>("#login-password", root).value;
+      const result = await deps.api.login(account, password);
+      const session = deps.api.toSession(result);
+      if (!session) {
+        throw new Error(deps.api.errorMessage(result.error));
+      }
+      applySession(session);
+      state.account = result.account;
+      await refreshState();
+    } catch (error) {
+      setAuthMessage(deps.api.errorMessage(error), true);
+    }
+  });
+
+  registerForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const email = el<HTMLInputElement>("#register-email", root).value.trim();
+      const username = el<HTMLInputElement>("#register-username", root).value.trim();
+      const password = el<HTMLInputElement>("#register-password", root).value;
+      const result = await deps.api.register(email, username, password);
+      const session = deps.api.toSession(result);
+      if (!session) {
+        throw new Error(deps.api.errorMessage(result.error));
+      }
+      applySession(session);
+      state.account = result.account;
+      await refreshState();
+    } catch (error) {
+      setAuthMessage(deps.api.errorMessage(error), true);
+    }
+  });
+
+  generateBtn.addEventListener("click", async () => {
+    if (!state.loggedIn) {
+      authModal.classList.remove("hidden");
+      return;
+    }
+
+    const prompt = promptInput.value.trim();
+    if (!prompt && !selectedFile) {
+      messageThread.innerHTML = `<article class="message-card assistant warning"><p>请先输入需求或上传论文文件。</p></article>`;
+      return;
+    }
+
+    generateBtn.disabled = true;
+    latestExportUrl = null;
+    exportBtn.disabled = true;
+
+    const titleBase = prompt || selectedFile?.name || `${jobLabels[state.selectedJobType]}任务`;
+    const stagesTimeline = [buildStages(0), buildStages(1), buildStages(2), buildStages(3)];
+    const percents = [18, 42, 71, 92];
+
+    try {
+      stagesTimeline.forEach((stages, index) => {
+        window.setTimeout(() => {
+          renderProgressCard(stages, percents[index], titleBase);
+          renderGeneratingPreview(percents[index]);
+        }, index * 650);
+      });
+
+      const paper: PaperInput = {
+        title: titleBase.slice(0, 80),
+        abstract: prompt || undefined,
+        pdfText: prompt || undefined,
+        language: state.selectedLanguage,
+        highlights: prompt ? [prompt] : undefined,
+        audience: "academic audience",
+        file: selectedFile,
+      };
+
+      const response = await deps.api.createJob(state.userId, state.selectedJobType, paper);
+      if (!response.ok || !response.result) {
+        throw new Error(deps.api.errorMessage(response.error));
+      }
+
+      state.account = response.result.account;
+      renderAccount();
+      renderProgressCard(buildStages(4, true), 100, titleBase);
+      renderJobResult(response.result.job as JobResult);
+      await refreshState();
+    } catch (error) {
+      messageThread.innerHTML = `<article class="message-card assistant warning"><p>${deps.api.errorMessage(error)}</p></article>`;
+      renderIdlePreview();
+    } finally {
+      generateBtn.disabled = false;
+    }
+  });
+
+  void restoreSession();
+  renderMenu();
+  renderExamples();
+  renderWorkspaceHeader();
+  renderIdlePreview();
+}
